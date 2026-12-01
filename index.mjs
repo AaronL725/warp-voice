@@ -24,6 +24,10 @@ const MAX_FORM = MAX_WAV + 1024 * 1024
 const MAX_RESPONSE = 8 * 1024 * 1024
 const RESPONSE_HEADERS = ["content-type", "retry-after", "x-warp-error-code"]
 const SDK = "@ai-sdk/openai-compatible"
+// Warp answers a typical dictation in about 1 s plus 55 ms per second of audio. A request that has
+// taken clearly longer gets one backup on a fresh connection, and the first final answer wins.
+const HEDGE_BASE_MS = 2500
+const HEDGE_PER_SECOND_MS = 60
 const OS_CATEGORY = { linux: "Linux", darwin: "macOS", win32: "Windows" }[process.platform] ?? process.platform
 
 function clientVersion(env = process.env) {
@@ -50,8 +54,8 @@ function createH2Post(idleMs = 10 * 60_000) {
     if (connection.active === 0 && !connection.session.destroyed) connection.session.destroy()
   }
 
-  function acquire(origin) {
-    if (current && (current.origin !== origin || current.session.closed || current.session.destroyed)) {
+  function acquire(origin, fresh) {
+    if (current && (fresh || current.origin !== origin || current.session.closed || current.session.destroyed)) {
       retire(current)
     }
     if (!current) {
@@ -77,7 +81,9 @@ function createH2Post(idleMs = 10 * 60_000) {
     }
   }
 
-  return function h2post(url, headers, body, signal) {
+  // fresh opens a new connection and makes it the shared one, so a request stuck on an unresponsive
+  // connection does not hold up the backup sent to replace it.
+  return function h2post(url, headers, body, signal, { fresh = false } = {}) {
     return new Promise((resolve, reject) => {
       const target = new URL(url)
       const chunks = []
@@ -96,7 +102,7 @@ function createH2Post(idleMs = 10 * 60_000) {
       if (signal?.aborted) return abort()
       signal?.addEventListener("abort", abort, { once: true })
       try {
-        connection = acquire(target.origin)
+        connection = acquire(target.origin, fresh)
         req = connection.session.request({ ":method": "POST", ":path": target.pathname + target.search, ...headers })
         req.on("response", (value) => { response = value })
         req.on("error", failed)
@@ -155,6 +161,97 @@ async function voiceUsage(getAuth, post, signal) {
   } catch {
     return unknown("Unable to read Warp Voice quota")
   }
+}
+
+// Wispr Flow formats spoken lists as HTML. Callers of an OpenAI-style transcription API paste the
+// text as is, so known block tags become plain-text lines.
+const BLOCK_TAG = /<\/?(?:ol|ul|li|p|br)\b[^>]*>/i
+const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", "#39": "'" }
+
+function plainText(text) {
+  if (!BLOCK_TAG.test(text)) return text
+  let out = text, previous
+  // Innermost lists first, so a nested list becomes indented lines inside its parent item.
+  const innermost = /<(ol|ul)\b[^>]*>((?:(?!<(?:ol|ul)\b)[\s\S])*?)<\/\1\s*>/gi
+  do {
+    previous = out
+    out = out.replace(innermost, (_, tag, inner) => {
+      let n = 0
+      const items = [...inner.matchAll(/<li\b[^>]*>([\s\S]*?)(?:<\/li\s*>|(?=<li\b)|$)/gi)].map(([, item]) => {
+        const [first, ...rest] = item.trim().split("\n")
+        const marker = tag.toLowerCase() === "ol" ? `${++n}. ` : "- "
+        return [marker + first.trim(), ...rest.map((line) => "   " + line)].join("\n")
+      })
+      return "\n" + items.join("\n") + "\n"
+    })
+  } while (out !== previous)
+  out = out.replace(/<br\s*\/?>/gi, "\n").replace(/<\/p\s*>/gi, "\n\n").replace(/<\/?(?:p|li|ol|ul)\b[^>]*>/gi, "")
+  out = out.replace(/&(amp|lt|gt|quot|apos|nbsp|#39);/g, (_, name) => ENTITIES[name])
+  const trailing = /\s$/.test(text) ? " " : ""
+  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim() + trailing
+}
+
+function wavSeconds(wav) {
+  // A canonical header keeps the byte rate at offset 28; fall back to 16 kHz mono 16-bit PCM.
+  const rate = wav.length >= 32 && wav.toString("latin1", 12, 16) === "fmt " ? wav.readUInt32LE(28) : 0
+  return Math.max(0, wav.length - 44) / (rate > 0 ? rate : 32000)
+}
+
+function hedgeDelay(seconds, env = process.env) {
+  const setting = env.WARP_VOICE_HEDGE?.trim().toLowerCase()
+  if (setting === "0" || setting === "off" || setting === "false") return Infinity
+  return HEDGE_BASE_MS + HEDGE_PER_SECOND_MS * seconds
+}
+
+// Sends the request, and once more on a fresh connection when the first is still pending after
+// delay or fails without a final answer. Any status below 500 is final. The slower request is
+// cancelled. A caller abort or deadline never starts the backup.
+function hedged(send, delay, signal) {
+  return new Promise((resolve, reject) => {
+    const attempts = []
+    let settled = false, timer, lastResponse, lastError
+    const finish = (settle, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      for (const attempt of attempts) if (attempt.pending) attempt.controller.abort()
+      settle(value)
+    }
+    const next = () => {
+      if (settled) return
+      if (signal.aborted) return finish(reject, lastError ?? signal.reason)
+      if (attempts.length < 2 && delay !== Infinity) return launch(true)
+      if (attempts.some((attempt) => attempt.pending)) return
+      if (lastResponse) finish(resolve, lastResponse)
+      else finish(reject, lastError)
+    }
+    const launch = (fresh) => {
+      clearTimeout(timer)
+      const attempt = { controller: new AbortController(), pending: true }
+      attempts.push(attempt)
+      let sent
+      try {
+        sent = Promise.resolve(send(AbortSignal.any([signal, attempt.controller.signal]), fresh))
+      } catch (error) {
+        sent = Promise.reject(error)
+      }
+      sent.then((response) => {
+        attempt.pending = false
+        if (response.headers[":status"] < 500) return finish(resolve, response)
+        lastResponse = response
+        next()
+      }, (error) => {
+        attempt.pending = false
+        lastError = error
+        next()
+      })
+    }
+    launch(false)
+    if (Number.isFinite(delay)) {
+      timer = setTimeout(() => { if (!settled && attempts.length < 2 && !signal.aborted) launch(true) }, delay)
+      timer.unref?.()
+    }
+  })
 }
 
 const errorResponse = (status, message) => Response.json({ error: { message } }, {
@@ -226,17 +323,19 @@ function voiceResponse(upstream, auth) {
   }
   const encoding = upstream.headers["content-encoding"]
   if (encoding && encoding !== "identity") return errorResponse(502, "Warp returned an unexpected response encoding")
+  let body = upstream.body
   try {
-    if (typeof JSON.parse(upstream.body.toString("utf8"))?.text !== "string") {
-      return errorResponse(502, "Warp returned no transcription field")
-    }
+    const data = JSON.parse(body.toString("utf8"))
+    if (typeof data?.text !== "string") return errorResponse(502, "Warp returned no transcription field")
+    const text = process.env.WARP_VOICE_HTML?.trim().toLowerCase() === "keep" ? data.text : plainText(data.text)
+    if (text !== data.text) body = Buffer.from(JSON.stringify({ ...data, text }))
   } catch {
     return errorResponse(502, "Warp returned invalid transcription JSON")
   }
   if (!headers.has("content-type")) headers.set("content-type", "application/json")
   // Fetch disallows a body on these status codes.
   if (status === 204 || status === 205) return errorResponse(502, "Warp returned no transcription")
-  return new Response(upstream.body, { status, headers })
+  return new Response(body, { status, headers })
 }
 
 async function transcribe(input, init, getAuth, post) {
@@ -295,7 +394,8 @@ async function transcribe(input, init, getAuth, post) {
     ...(language ? { language } : {}), ...(prompt ? { prompt } : {}),
   })
   try {
-    return voiceResponse(await post(TRANSCRIBE_URL, upstreamHeaders, body, signal), auth)
+    const send = (attemptSignal, fresh) => post(TRANSCRIBE_URL, upstreamHeaders, body, attemptSignal, fresh ? { fresh } : undefined)
+    return voiceResponse(await hedged(send, hedgeDelay(wavSeconds(wav)), signal), auth)
   } catch {
     return signal.aborted ? interrupted() : errorResponse(502, "Warp Voice did not return a response")
   }
@@ -330,4 +430,6 @@ function createPlugin(post = h2post) {
 }
 
 export const WarpVoicePlugin = async () => createPlugin()
-export const _internal = { createPlugin, createH2Post, clientVersion, MAX_WAV, MAX_FORM, MAX_RESPONSE }
+export const _internal = {
+  createPlugin, createH2Post, clientVersion, hedged, hedgeDelay, plainText, wavSeconds, MAX_WAV, MAX_FORM, MAX_RESPONSE,
+}

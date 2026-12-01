@@ -42,6 +42,11 @@ test("Magpie's binary multipart reaches Warp losslessly and the upstream JSON is
   expect(payload).toEqual({ provider: "wispr", audio: wav.toString("base64"), language: "zh", prompt: "实验" })
 })
 
+test("Wispr's HTML list markup reaches the caller as plain text with other fields kept", async () => {
+  const fetch = await loader(() => reply(JSON.stringify({ text: "Plan:<ol><li>Test</li><li>Ship</li></ol>", extra: 1 })))
+  expect(await (await fetch(requestFor(formFor()))).json()).toEqual({ text: "Plan:\n1. Test\n2. Ship", extra: 1 })
+})
+
 test("disabled chat and invalid requests never reach Warp", async () => {
   const fetch = await loader(() => { throw new Error("Unexpected upstream request") })
   const badFormat = formFor()

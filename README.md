@@ -44,15 +44,20 @@ curl -fsS "$MAGPIE_URL/v1/audio/transcriptions" \
   -H "Authorization: Bearer $MAGPIE_KEY" \
   -F 'model=warp-voice/wispr' \
   -F 'file=@sample.wav;type=audio/wav' \
-  -F 'language=zh'
+  -F 'language=zh-CN'
 ```
 
 Use a 16 kHz, mono, 16-bit PCM WAV, the format sent by Warp's desktop client.
 The file limit is 12 MiB and the plugin deadline is 120 seconds. You can omit
-`language` to let the upstream service detect it. `prompt` is forwarded if
-provided. Omit `response_format` or set it to `json`.
+`language` to let the upstream service detect it. Wispr Flow answers
+`language=zh` in Traditional Chinese; use `zh-CN` or omit it for Simplified
+Chinese. `prompt` is forwarded, but Warp's transcription API ignores it. Omit
+`response_format` or set it to `json`.
 
-A successful response is Warp's JSON, including the `text` field. Magpie wraps
+A successful response is Warp's JSON, including the `text` field. Wispr Flow
+formats spoken lists as HTML (`<ol><li>`); the plugin turns these into
+numbered or bulleted plain-text lines. Set `WARP_VOICE_HTML=keep` in the
+gateway environment to receive the markup unchanged. Magpie wraps
 upstream errors in its own JSON format. An exhausted Voice quota returns HTTP
 429 with `OUT_OF_CREDITS` in the error message. Magpie `v0.1.4710` strips
 Warp's quota header and `Retry-After` on this route.
@@ -63,6 +68,15 @@ and client model IDs.
 
 [Magpie plugin documentation](https://usemagpie.ai/docs/plugins) ·
 [Warp Voice documentation](https://docs.warp.dev/agents/local-agents/interacting-with-agents/voice/)
+
+## Latency
+
+Warp usually answers in about 1 second plus 55 ms per second of audio. When a
+request is still pending after 2.5 seconds plus 60 ms per second of audio, or
+fails with a transport error or 5xx, the plugin sends the same audio once more
+on a fresh HTTP/2 connection and returns the first final answer, cancelling the
+other. The backup costs one extra Voice request. Set `WARP_VOICE_HEDGE=off` in
+the gateway environment to disable it.
 
 ## Tests
 

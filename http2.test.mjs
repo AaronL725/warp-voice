@@ -105,6 +105,26 @@ test("the idle timer starts after the last request and the next request reconnec
   })
 })
 
+test("a fresh request opens a new shared connection while the old one finishes its stream", async () => {
+  const post = _internal.createH2Post()
+  const slow = Promise.withResolvers()
+  await withServer((stream, headers) => {
+    if (headers["x-test"] === "slow") return slow.resolve(stream)
+    stream.respond({ ":status": 200 })
+    stream.end("ok")
+  }, async (url, opened) => {
+    const pending = post(url, { "x-test": "slow" }, "first")
+    const stream = await slow.promise
+    expect((await post(url, {}, "backup", undefined, { fresh: true })).body.toString()).toBe("ok")
+    expect(opened()).toBe(2)
+    await post(url, {}, "reused")
+    expect(opened()).toBe(2)
+    stream.respond({ ":status": 200 })
+    stream.end("slow")
+    expect((await pending).body.toString()).toBe("slow")
+  })
+})
+
 test("GOAWAY lets an accepted request finish and sends the next on a new connection", async () => {
   const post = _internal.createH2Post()
   await withServer((stream, headers) => {

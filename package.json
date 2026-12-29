@@ -1,17 +1,14 @@
 {
   "name": "warp-voice",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Magpie provider plugin for Warp Voice speech-to-text",
   "type": "module",
-  "main": "./opencode.mjs",
+  "main": "./src/index.ts",
   "exports": {
-    ".": "./opencode.mjs"
+    ".": "./src/index.ts"
   },
   "files": [
-    "index.mjs",
-    "auth.mjs",
-    "opencode.mjs",
-    "README.md",
+    "src",
     "assets/warp-voice.png"
   ],
   "keywords": [
@@ -26,5 +23,13 @@
   },
   "magpie": {
     "icon": "https://raw.githubusercontent.com/AaronL725/warp-voice/main/assets/warp-voice.png"
+  },
+  "scripts": {
+    "check": "tsc && biome check && bun test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "@types/bun": "1.5.0",
+    "typescript": "7.1.2"
   }
 }

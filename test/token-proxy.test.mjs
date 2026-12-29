@@ -1,10 +1,13 @@
 import { afterEach, expect, test } from "bun:test"
-import { exchange } from "./auth.mjs"
+import { exchange } from "../src/auth.ts"
 
 const real = globalThis.fetch
 afterEach(() => (globalThis.fetch = real))
 const jwt = (claims) => `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`
-const custom = jwt({ uid: "anonymous-user", aud: "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit" })
+const custom = jwt({
+  uid: "anonymous-user",
+  aud: "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit",
+})
 
 for (const failure of ["network", "timeout", "503", "429", "malformed"]) {
   test(`refresh retries via Warp's proxy after ${failure}, preserving the form`, async () => {
@@ -36,8 +39,10 @@ test("definitive refresh rejection is not retried and never echoes the secret", 
     calls++
     return Response.json({ error: { message: "INVALID_REFRESH_TOKEN: secret-refresh" } }, { status: 400 })
   }
-  try { await exchange("secret-refresh"); throw new Error("expected rejection") }
-  catch (error) {
+  try {
+    await exchange("secret-refresh")
+    throw new Error("expected rejection")
+  } catch (error) {
     expect(error.signIn).toBe("expired")
     expect(error.message).not.toContain("secret-refresh")
   }
@@ -46,7 +51,10 @@ test("definitive refresh rejection is not retried and never echoes the secret", 
 
 test("both token services being unreachable does not expire a sign-in", async () => {
   let calls = 0
-  globalThis.fetch = async () => { calls++; throw new Error("synthetic network failure") }
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("synthetic network failure")
+  }
   const error = await exchange("refresh").catch((error) => error)
   expect(error.status).toBe(503)
   expect(error.signIn).toBeUndefined()
@@ -72,12 +80,15 @@ test("custom token exchange falls back to Warp and renews with the returned refr
   expect(saved.refresh).toBe("renewable")
   expect((await exchange(saved.refresh)).refresh).toBe("renewed")
   expect(calls.map((url) => url.hostname)).toEqual([
-    "identitytoolkit.googleapis.com", "app.warp.dev", "securetoken.googleapis.com",
+    "identitytoolkit.googleapis.com",
+    "app.warp.dev",
+    "securetoken.googleapis.com",
   ])
   expect(calls[1].pathname).toBe("/proxy/customToken")
 })
 
 test("custom-token rejection is an explicit login failure rather than a refresh request", async () => {
-  globalThis.fetch = async () => Response.json({ error: { message: "INVALID_CUSTOM_TOKEN" } }, { status: 400 })
+  globalThis.fetch = async () =>
+    Response.json({ error: { message: "INVALID_CUSTOM_TOKEN" } }, { status: 400 })
   await expect(exchange(custom)).rejects.toMatchObject({ status: 401, signIn: "expired" })
 })
